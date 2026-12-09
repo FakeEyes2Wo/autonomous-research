@@ -66,9 +66,9 @@ test('supported DSH client metadata is a resolvable browser graph contract', asy
   for (const dependency of packageJson.dsh.client.inject) {
     assert.ok(packageJson.peerDependencies[dependency], `${dependency} must be declared as a peer dependency`);
   }
-  assert.equal(packageJson.engines.dsh, '0.2.0-rc.1 || 0.2.1-rc.2');
+  assert.equal(packageJson.engines.dsh, '0.2.2-rc.3');
   for (const [name, version] of Object.entries(packageJson.peerDependencies)) {
-    if (name.startsWith('@deepseek-ai/dsh-')) assert.equal(version, '0.2.0-rc.1 || 0.2.1-rc.2');
+    if (name.startsWith('@deepseek-ai/dsh-')) assert.equal(version, '0.2.2-rc.3');
   }
 });
 

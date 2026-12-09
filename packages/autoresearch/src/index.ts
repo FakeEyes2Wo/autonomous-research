@@ -78,6 +78,12 @@ export function apply(ctx: {
     attachments: ctx.attachments,
     llm: ctx.llm as SubagentProviderOptions['llm'],
   })
+  // DSH 0.2.1 dropped the subagent start-time `toolFilter`. Apply the same
+  // role policy as a scoped restriction in the child's creation window.
+  ctx.on('agent/created', (payload) => {
+    provider.restrictAgent(payload.agent)
+    return undefined
+  })
 
   const reviewer: HumanReviewer = {
     async ask(request: HumanReviewRequest, signal: AbortSignal, agent?: unknown): Promise<HumanReviewAnswer> {

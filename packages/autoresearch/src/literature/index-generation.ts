@@ -331,7 +331,10 @@ function makeManifest(records: CorpusRecords): GenerationManifest {
   const corpusHash = hashJson(corpus)
   const partitionFiles = corpus.partitionScopes.map(({ partitionId }) => ({
     partitionId,
-    file: `${sha256(`partition:${partitionId}`)}.sqlite`,
+    // Keep the shared partition filename bounded: SQLite creates adjacent
+    // `-journal`/`-wal` files, and Windows rejects those once the full path
+    // crosses MAX_PATH. 24 hex characters still give 96 bits of identity.
+    file: `${sha256(`partition:${partitionId}`).slice(0, 24)}.sqlite`,
   }))
   const manifestHash = hashJson({ schema: MANIFEST_SCHEMA, config: INDEX_CONFIG, corpus, partitionFiles })
   const generationId = `gen_${manifestHash}`

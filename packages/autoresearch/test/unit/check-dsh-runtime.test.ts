@@ -86,7 +86,7 @@ test('reports the consuming plugin and its missing transitive ESM dependency', a
   assert.match(result.stderr, /missing-ralph-peer/)
 })
 
-test('uses import conditions for package subpaths and reports selected runtime versions', async (t) => {
+test('uses import conditions for preset packages and reports selected runtime versions', async (t) => {
   const runtime = await makeRuntime(t)
   await writePackage(runtime.nodeModules, '@deepseek-ai/dsh-tool-workflow', "import 'missing-workflow-peer'\nexport default {}\n")
   await writePackage(runtime.nodeModules, 'missing-workflow-peer')
@@ -97,7 +97,8 @@ test('uses import conditions for package subpaths and reports selected runtime v
   assert.match(result.stdout, /@deepseek-ai\/dsh 0\.1\.5-fixture/)
   assert.match(result.stdout, /@deepseek-ai\/cordis 9\.8\.7/)
   assert.match(result.stdout, /@deepseek-ai\/dsh-agent 9\.8\.7/)
-  assert.match(result.stdout, /@deepseek-ai\/dsh-tool-subagent-control\/list-agents/)
+  assert.match(result.stdout, /PASS @deepseek-ai\/dsh-tool-subagent-control\s/)
+  assert.doesNotMatch(result.stdout, /dsh-tool-subagent-control\/list-agents/)
   assert.match(result.stdout, /runtime imports passed/i)
 })
 

@@ -2,11 +2,11 @@
 
 Optional DSH Web surface for simple AutoResearch settings and a LaTeX/PDF research workbench.
 
-Source release **0.2.1**, paired with core **0.2.1**. Supported DSH versions are
-**0.2.0-rc.1** and **0.2.1-rc.2**, with Cordis **~4.0.4**; older hosts must be upgraded first.
+Source release **0.2.2**, paired with core **0.2.2**. The supported DSH version is
+**0.2.2-rc.3**, with Cordis **~4.1.0**; upgrade the host before installing.
 The independent CPA package stays at **0.1.0**. See the
-[release notes](../../docs/releases/v0.2.1.md) and
-[verification record](../../docs/verification/2026-10-19-version-alignment-v0.2.1.md).
+[release notes](../../docs/releases/v0.2.2.md) and
+[verification record](../../docs/verification/2026-12-09-dsh-0.2.2-rc.3.md).
 
 Settings show model source, orchestration budget, paper output, workflow mode
 and paper improvement rounds. Low-call and full research workflows both require
@@ -219,8 +219,8 @@ After reviewing the allowlist, run the profile package manager in that profile
 public `inject: ['webServer']` declaration waits for the native web service;
 the browser `dsh.client` manifest is consumed by the host's web composition.
 The repository's Cordis/SlotCore and real local profile checks validate this
-contract with SlotCore 0.2.0-rc.1 and a live DSH 0.2.1-rc.2
-host (Cordis 4.0.5). Re-run the core package's
+contract with SlotCore 0.2.2-rc.3 and a live DSH 0.2.2-rc.3
+host (Cordis 4.1.0). Re-run the core package's
 `install:dsh -- web --dsh-package <absolute host dsh/package.json>` command when upgrading: this release discovers the
 `auto-research` preset through a declarative profile row, not `.agent-presets`.
 

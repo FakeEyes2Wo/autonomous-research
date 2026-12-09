@@ -9,6 +9,29 @@ import { parseDocument, isSeq, isMap } from 'yaml'
 const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const yamlOptions = { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value) => value }] }
 
+function migrateSubagentRows(node) {
+  let changed = false
+  if (isSeq(node)) {
+    for (let index = node.items.length - 1; index >= 0; index--) {
+      const item = node.items[index]
+      if (isMap(item) && item.get('name') === '@deepseek-ai/dsh-tool-subagent-control/list-agents') {
+        node.items.splice(index, 1)
+        changed = true
+      }
+    }
+    for (const item of node.items) changed = migrateSubagentRows(item) || changed
+  } else if (isMap(node)) {
+    const config = node.get('config')
+    if (node.get('name') === '@deepseek-ai/dsh-tool-subagent' && isMap(config) && config.has('backgroundMode')) {
+      config.delete('backgroundMode')
+      changed = true
+    }
+    changed = migrateSubagentRows(config) || changed
+    changed = migrateSubagentRows(node.get('plugins')) || changed
+  }
+  return changed
+}
+
 async function installPresetDeclaration(patch, install = true) {
   const document = parseDocument(patch, yamlOptions)
   const metadata = parseDocument(await readFile(join(pkgRoot, 'presets/auto_research/preset.yml'), 'utf8'), yamlOptions)
@@ -49,6 +72,7 @@ async function installPresetDeclaration(patch, install = true) {
     newDeclaration.set('config', config)
     document.contents.add(insertion)
   } else {
+    if (declaration && migrateSubagentRows(declaration.get('config'))) return document.toString({ lineWidth: 0 })
     // An existing owned declaration is user-managed. Return the source verbatim so
     // both its formatting and any tagged YAML values survive repeat installs.
     return patch

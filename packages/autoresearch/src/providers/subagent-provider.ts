@@ -34,6 +34,24 @@ const LONG_TASK_ROLES = new Set<RoleName>(['research-worker'])
 const REGISTRY_FILE = join('.autoresearch', 'subagent-tasks.json')
 const READ_ONLY_PAPER_ROLES = new Set<RoleName>(['coverage-reviewer', 'figure-reviewer', 'paper-contract-reviewer', 'layout-reviewer', 'paper-reviewer', 'proof-checker', 'claim-auditor', 'citation-auditor', 'kill-argument-reviewer'])
 const READ_ONLY_DISCOVERY_ROLES = new Set<RoleName>(['idea-query-planner', 'idea-similarity-reviewer'])
+const READ_ONLY_TOOLS: ToolRestriction = { allow: ['read', 'read_image', 'glob', 'grep'] }
+const NO_TOOLS: ToolRestriction = { allow: [] }
+
+// Published activations no longer observe the start signal. Reject the wait on
+// cancellation so the caller's finally block disposes the activation promptly.
+async function activationResult<T>(result: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort: () => void = () => {}
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason ?? new DOMException('subagent aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) onAbort()
+  })
+  try {
+    return await Promise.race([cancelled, result])
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+}
 
 export interface SubagentProviderOptions {
   attachments?: { saveImage(input: { data: Uint8Array; mediaType: string; name: string }): Promise<Extract<ContentBlock, { type: 'image' }>['attachment']> }
@@ -42,6 +60,22 @@ export interface SubagentProviderOptions {
   context?: Pick<Context, 'on'>
   /** A host-supplied, validated DSH ToolRestriction for JSON repair. */
   repairToolFilter?: ToolRestriction
+}
+
+/**
+ * The 0.2.0-rc.1 subagent seam. It is kept only so the package can still run
+ * against an older host (and so the existing fixtures can exercise the same
+ * provider); the supported 0.2.2 host takes the `startActivation` path.
+ */
+interface LegacySubagentRuntime {
+  start?(provider: string, request: Record<string, unknown>): Promise<{
+    id: SessionId
+    result: Promise<{ output: readonly ContentBlock[]; structured?: unknown; stopReason: string }>
+    dispose(): Promise<void>
+  }>
+  startContinuable?(spec: Record<string, unknown>): Promise<{ childId: SessionId; messageId: string }>
+  sendMessage?(sender: Agent, targetId: SessionId, content: ContentBlock[], options: { signal: AbortSignal }): Promise<unknown>
+  interrupt?(targetSessionId: SessionId, authority: { kind: 'ancestor'; agent: Agent }): void
 }
 
 interface PersistedTask {
@@ -368,6 +402,7 @@ export class SubagentRoleAgentProvider implements RoleAgentProvider {
   private readonly eventContext?: Pick<Context, 'on'>
   private readonly repairToolFilter: ToolRestriction
   private readonly events: SubagentRunEndInfo[] = []
+  private readonly restrictions = new Map<string, ToolRestriction>()
   private readonly waiters: Array<{
     id: SessionId
     resolve: (value: SubagentRunEndInfo) => void
@@ -383,6 +418,35 @@ export class SubagentRoleAgentProvider implements RoleAgentProvider {
     this.providerName = options.providerName ?? 'spawn'
     this.eventContext = options.context
     this.repairToolFilter = options.repairToolFilter ?? { allow: [] }
+  }
+
+  /**
+   * Restrict a newly created child before its first turn.
+   *
+   * DSH 0.2.1 removed `toolFilter` from the subagent start request; the supported
+   * replacement is a scoped `tools.restrict()` in the child's creation window.
+   * The host installs `agent/created` and delegates the lookup here, so the
+   * provider still owns role policy and the host never learns role names.
+   */
+  restrictAgent(agent: Agent): void {
+    const restriction = this.restrictions.get(String(agent.id))
+    if (restriction) agent.ctx.tools.restrict(restriction)
+  }
+
+  private restrictionFor(role: RoleName, kind: 'role' | 'repair'): ToolRestriction | undefined {
+    if (READ_ONLY_DISCOVERY_ROLES.has(role)) return NO_TOOLS
+    if (READ_ONLY_PAPER_ROLES.has(role)) return kind === 'repair' ? NO_TOOLS : READ_ONLY_TOOLS
+    if (role === 'project-explorer') return NO_TOOLS
+    return kind === 'repair' ? this.repairToolFilter : undefined
+  }
+
+  private holdRestriction(childId: SessionId, restriction: ToolRestriction | undefined): () => void {
+    if (!restriction) return () => undefined
+    const key = String(childId)
+    this.restrictions.set(key, restriction)
+    return () => {
+      if (this.restrictions.get(key) === restriction) this.restrictions.delete(key)
+    }
   }
 
   private async nativePrompt(role: RoleName, input: RoleInput, context: RoleExecutionContext, text: string): Promise<ContentBlock[]> {
@@ -457,9 +521,122 @@ export class SubagentRoleAgentProvider implements RoleAgentProvider {
     context: RoleExecutionContext,
     feedback?: string,
   ): Promise<RoleOutput> {
-    if (!this.runtime.startContinuable || !this.eventContext) {
-      return this.runOneShotAttempt(role, input, context, feedback)
+    if (typeof this.runtime.startActivation !== 'function') {
+      const legacy = this.runtime as unknown as LegacySubagentRuntime
+      if (!legacy.startContinuable || !this.eventContext) return this.runOneShotAttempt(role, input, context, feedback)
+      return this.runLegacyContinuableAttempt(legacy, role, input, context, feedback)
     }
+    const taskId = input.taskId ?? role
+    const fingerprint = taskFingerprint(role, input, context)
+    return withTaskLock(input.runDir, taskId, async () => {
+      const logger = createLogger(input.runDir)
+      const persisted = (await readRegistry(input.runDir)).tasks[taskId]
+      if (persisted?.literatureSources) exposedLiteratureSources.set(input, persisted.literatureSources)
+      if (persisted && persisted.fingerprint !== fingerprint) throw new Error(`task registry conflict for ${taskId}: input revision changed`)
+      if (persisted?.status === 'provisioning') throw new Error(`continuable task ${taskId} has an unresolved provisioning record; refusing replay`)
+      if (persisted?.status === 'completed') {
+        return { text: persisted.text ?? '', structured: persisted.structured, stopReason: persisted.stopReason ?? 'completed', childId: persisted.childId }
+      }
+      this.ensureListener()
+      let childId = persisted?.childId
+      const route = routeFor(input, role, context)
+      const restriction = this.restrictionFor(role, 'role')
+      const budgetFailure = { value: undefined as unknown }
+      const registerChild = (id: SessionId) => context.requestLedger
+        ? registerOwnedSession(String(id), sessionBinding(role, taskId, String(id), context, route, budgetFailure)!)
+        : undefined
+      let releaseOwnership: (() => void) | undefined
+      let releaseRestriction: (() => void) | undefined
+      try {
+        if (childId && this.runtime.sendMessage) {
+          releaseOwnership = registerChild(childId)
+          releaseRestriction = this.holdRestriction(childId, restriction)
+          logger.info('[subagent:' + role + '] resuming continuable id=' + childId)
+          await this.runtime.sendMessage(context.parent as Agent, childId, [{ type: 'text', text: 'Continue the existing task from its current state. Do not restart completed work. Return the final structured result when done.' }], { signal: context.signal })
+        } else {
+          if (childId) throw new Error('continuable child exists but sendMessage is unavailable')
+          const promptWithFeedback = await buildBoundPrompt(role, input, routeFor(input, role, context), context, feedback)
+          logger.info('[subagent:' + role + '] calling ctx.subagents.startActivation provider=' + this.providerName)
+          const reservedChildId = makeSessionId('ar-' + createHash('sha256').update(`${context.runId ?? 'legacy'}:${taskId}:${fingerprint}`).digest('hex').slice(0, 32))
+          await updateRegistry(input.runDir, taskId, () => ({ childId: reservedChildId, fingerprint, status: 'provisioning' }))
+          releaseOwnership = registerChild(reservedChildId)
+          releaseRestriction = this.holdRestriction(reservedChildId, restriction)
+          let started
+          try {
+            const nativePrompt = await this.nativePrompt(role, input, context, promptWithFeedback)
+            started = await transportWithExposure(role, input, promptWithFeedback, () => this.runtime.startActivation({
+              provider: this.providerName,
+              label: role,
+              childId: reservedChildId,
+              prompt: nativePrompt,
+              parent: context.parent as Agent,
+              ...(agentOptions(route) ? { agentOptions: agentOptions(route) } : {}),
+              signal: context.signal,
+              delivery: 'caller',
+            }))
+          } catch (error) {
+            releaseOwnership?.()
+            releaseOwnership = undefined
+            releaseRestriction?.()
+            releaseRestriction = undefined
+            await updateRegistry(input.runDir, taskId, () => undefined).catch(() => undefined)
+            throw error
+          }
+          const startedChildId = started.childId
+          if (!startedChildId) {
+            releaseOwnership?.()
+            releaseOwnership = undefined
+            releaseRestriction?.()
+            releaseRestriction = undefined
+            await updateRegistry(input.runDir, taskId, () => undefined).catch(() => undefined)
+            throw new Error('continuable start returned no child id')
+          }
+          if (startedChildId !== reservedChildId) {
+            try { this.runtime.interrupt?.(startedChildId, { kind: 'ancestor', agent: context.parent as Agent }) } catch { /* preserve the provisioning record for investigation */ }
+            releaseOwnership?.()
+            releaseOwnership = undefined
+            releaseRestriction?.()
+            releaseRestriction = undefined
+            throw new Error('continuable start returned a different child id than the reserved identity')
+          }
+          childId = startedChildId
+          try {
+            await updateRegistry(input.runDir, taskId, () => ({ childId: startedChildId, fingerprint, status: 'pending', literatureSources: exposedLiteratureSources.get(input) }))
+          } catch (error) {
+            try { this.runtime.interrupt?.(startedChildId, { kind: 'ancestor', agent: context.parent as Agent }) } catch { /* provisioning record remains fail-closed */ }
+            throw error
+          }
+          logger.info('[subagent:' + role + '] continuable started id=' + startedChildId)
+        }
+        if (!childId) throw new Error('continuable start returned no child id')
+        const activeChildId = childId
+        const end = await this.waitForEnd(activeChildId, context)
+        logger.info(`[subagent:${role}] continuable ended stopReason=${end.stopReason}`)
+        if (budgetFailure.value) throw budgetFailure.value
+        if (end.stopReason !== 'completed') throw stopError(end.stopReason)
+        const text = textFromBlocks(end.lastAssistantMessage)
+        const parsed = parseJsonDetailed(text)
+        const structured = parsed.ok ? parsed.value : undefined
+        const output = { text, structured, stopReason: end.stopReason, childId: String(activeChildId) }
+        if (parsed.ok) {
+          await updateRegistry(input.runDir, taskId, () => ({ childId: activeChildId, fingerprint, status: 'completed', stopReason: end.stopReason, text, structured, literatureSources: exposedLiteratureSources.get(input) }))
+        }
+        return output
+      } finally {
+        releaseRestriction?.()
+        releaseOwnership?.()
+      }
+    })
+  }
+
+  /** 0.2.0-rc.1 host path; see {@link LegacySubagentRuntime}. */
+  private async runLegacyContinuableAttempt(
+    legacy: LegacySubagentRuntime,
+    role: RoleName,
+    input: RoleInput,
+    context: RoleExecutionContext,
+    feedback?: string,
+  ): Promise<RoleOutput> {
     const taskId = input.taskId ?? role
     const fingerprint = taskFingerprint(role, input, context)
     return withTaskLock(input.runDir, taskId, async () => {
@@ -480,58 +657,58 @@ export class SubagentRoleAgentProvider implements RoleAgentProvider {
         : undefined
       let releaseOwnership: (() => void) | undefined
       try {
-        if (childId && this.runtime.sendMessage) {
-        releaseOwnership = registerChild(childId)
-        logger.info('[subagent:' + role + '] resuming continuable id=' + childId)
-        await this.runtime.sendMessage(context.parent as Agent, childId, [{ type: 'text', text: 'Continue the existing task from its current state. Do not restart completed work. Return the final structured result when done.' }], { signal: context.signal })
+        if (childId && legacy.sendMessage) {
+          releaseOwnership = registerChild(childId)
+          logger.info('[subagent:' + role + '] resuming continuable id=' + childId)
+          await legacy.sendMessage(context.parent as Agent, childId, [{ type: 'text', text: 'Continue the existing task from its current state. Do not restart completed work. Return the final structured result when done.' }], { signal: context.signal })
         } else {
-        if (childId) throw new Error('continuable child exists but sendMessage is unavailable')
-        const promptWithFeedback = await buildBoundPrompt(role, input, routeFor(input, role, context), context, feedback)
-        logger.info('[subagent:' + role + '] calling ctx.subagents.startContinuable provider=' + this.providerName)
-        const reservedChildId = makeSessionId('ar-' + createHash('sha256').update(`${context.runId ?? 'legacy'}:${taskId}:${fingerprint}`).digest('hex').slice(0, 32))
-        await updateRegistry(input.runDir, taskId, () => ({ childId: reservedChildId, fingerprint, status: 'provisioning' }))
-        releaseOwnership = registerChild(reservedChildId)
-        let started
-        try {
-          const nativePrompt = await this.nativePrompt(role, input, context, promptWithFeedback)
-          started = await transportWithExposure(role, input, promptWithFeedback, () => this.runtime.startContinuable!({
-          provider: this.providerName,
-          label: role,
-          childId: reservedChildId,
-          request: {
-            prompt: nativePrompt,
-            parent: context.parent as Agent,
-            ...(agentOptions(route) ? { agentOptions: agentOptions(route) } : {}),
-          },
-          signal: context.signal,
-          }))
-        } catch (error) {
-          releaseOwnership?.()
-          releaseOwnership = undefined
-          await updateRegistry(input.runDir, taskId, () => undefined).catch(() => undefined)
-          throw error
-        }
-        const startedChildId = started.childId
-        if (!startedChildId) {
-          releaseOwnership?.()
-          releaseOwnership = undefined
-          await updateRegistry(input.runDir, taskId, () => undefined).catch(() => undefined)
-          throw new Error('continuable start returned no child id')
-        }
-        if (startedChildId !== reservedChildId) {
-          try { this.runtime.interrupt?.(startedChildId, { kind: 'ancestor', agent: context.parent as Agent }) } catch { /* preserve the provisioning record for investigation */ }
-          releaseOwnership?.()
-          releaseOwnership = undefined
-          throw new Error('continuable start returned a different child id than the reserved identity')
-        }
-        childId = startedChildId
-        try {
-          await updateRegistry(input.runDir, taskId, () => ({ childId: startedChildId, fingerprint, status: 'pending', literatureSources: exposedLiteratureSources.get(input) }))
-        } catch (error) {
-          try { this.runtime.interrupt?.(startedChildId, { kind: 'ancestor', agent: context.parent as Agent }) } catch { /* provisioning record remains fail-closed */ }
-          throw error
-        }
-        logger.info('[subagent:' + role + '] continuable started id=' + startedChildId)
+          if (childId) throw new Error('continuable child exists but sendMessage is unavailable')
+          const promptWithFeedback = await buildBoundPrompt(role, input, routeFor(input, role, context), context, feedback)
+          logger.info('[subagent:' + role + '] calling ctx.subagents.startContinuable provider=' + this.providerName)
+          const reservedChildId = makeSessionId('ar-' + createHash('sha256').update(`${context.runId ?? 'legacy'}:${taskId}:${fingerprint}`).digest('hex').slice(0, 32))
+          await updateRegistry(input.runDir, taskId, () => ({ childId: reservedChildId, fingerprint, status: 'provisioning' }))
+          releaseOwnership = registerChild(reservedChildId)
+          let started
+          try {
+            const nativePrompt = await this.nativePrompt(role, input, context, promptWithFeedback)
+            started = await transportWithExposure(role, input, promptWithFeedback, () => legacy.startContinuable!({
+              provider: this.providerName,
+              label: role,
+              childId: reservedChildId,
+              request: {
+                prompt: nativePrompt,
+                parent: context.parent as Agent,
+                ...(agentOptions(route) ? { agentOptions: agentOptions(route) } : {}),
+              },
+              signal: context.signal,
+            }))
+          } catch (error) {
+            releaseOwnership?.()
+            releaseOwnership = undefined
+            await updateRegistry(input.runDir, taskId, () => undefined).catch(() => undefined)
+            throw error
+          }
+          const startedChildId = started.childId
+          if (!startedChildId) {
+            releaseOwnership?.()
+            releaseOwnership = undefined
+            await updateRegistry(input.runDir, taskId, () => undefined).catch(() => undefined)
+            throw new Error('continuable start returned no child id')
+          }
+          if (startedChildId !== reservedChildId) {
+            try { legacy.interrupt?.(startedChildId, { kind: 'ancestor', agent: context.parent as Agent }) } catch { /* preserve the provisioning record for investigation */ }
+            releaseOwnership?.()
+            releaseOwnership = undefined
+            throw new Error('continuable start returned a different child id than the reserved identity')
+          }
+          childId = startedChildId
+          try {
+            await updateRegistry(input.runDir, taskId, () => ({ childId: startedChildId, fingerprint, status: 'pending', literatureSources: exposedLiteratureSources.get(input) }))
+          } catch (error) {
+            try { legacy.interrupt?.(startedChildId, { kind: 'ancestor', agent: context.parent as Agent }) } catch { /* provisioning record remains fail-closed */ }
+            throw error
+          }
+          logger.info('[subagent:' + role + '] continuable started id=' + startedChildId)
         }
         if (!childId) throw new Error('continuable start returned no child id')
         const activeChildId = childId
@@ -595,7 +772,6 @@ export class SubagentRoleAgentProvider implements RoleAgentProvider {
       schema,
       kind: 'repair',
       label: role + ' json-repair',
-      toolFilter: this.repairToolFilter,
       log: 'repair',
     })
   }
@@ -609,40 +785,79 @@ export class SubagentRoleAgentProvider implements RoleAgentProvider {
       schema?: ObjectJsonSchema
       kind: 'role' | 'repair'
       label: string
-      toolFilter?: ToolRestriction
       log: 'one-shot' | 'repair'
     },
   ): Promise<RoleOutput> {
     const logger = createLogger(input.runDir)
     if (options.kind === 'repair') await context.admitPaperReviewRepair?.()
-    if (options.log === 'one-shot') logger.info(`[subagent:${role}] calling ctx.subagents.start provider=${this.providerName}`)
+    if (options.log === 'one-shot') logger.info(`[subagent:${role}] calling ctx.subagents.startActivation provider=${this.providerName}`)
     const started = Date.now()
     const route = routeFor(input, role, context)
     const budgetFailure = { value: undefined as unknown }
     const provisional = sessionBinding(role, input.taskId ?? role, (options.kind === 'repair' ? 'pending-repair-' : 'pending-') + randomUUID(), context, route, budgetFailure, options.kind)
+    const legacy = this.runtime as unknown as LegacySubagentRuntime
+    if (typeof this.runtime.startActivation !== 'function' && typeof legacy.start === 'function') {
+      const startOptions = {
+        label: options.label,
+        prompt: options.kind === 'repair' ? [{ type: 'text' as const, text: options.prompt }] : await this.nativePrompt(role, input, context, options.prompt),
+        parent: context.parent as Agent,
+        signal: context.signal,
+        ...(options.schema !== undefined ? { outputSchema: options.schema } : {}),
+        ...(agentOptions(route) ? { agentOptions: agentOptions(route) } : {}),
+        ...(READ_ONLY_DISCOVERY_ROLES.has(role) ? { toolFilter: NO_TOOLS } : READ_ONLY_PAPER_ROLES.has(role) ? { toolFilter: options.kind === 'repair' ? NO_TOOLS : READ_ONLY_TOOLS } : role === 'project-explorer' ? { toolFilter: NO_TOOLS } : options.kind === 'repair' ? { toolFilter: this.repairToolFilter } : {}),
+      }
+      const start = () => transportWithExposure(role, input, options.prompt, () => legacy.start!(this.providerName, startOptions), options.kind === 'repair')
+      const run = provisional ? await withRequestBinding(provisional, start) : await start()
+      if (options.log === 'one-shot') logger.info(`[subagent:${role}] started id=${String(run.id ?? '')}`)
+      const releaseOwnership = context.requestLedger
+        ? registerOwnedSession(String(run.id), sessionBinding(role, input.taskId ?? role, String(run.id), context, route, budgetFailure, options.kind)!)
+        : undefined
+      try {
+        const result = await activationResult(run.result, context.signal)
+        if (budgetFailure.value) throw budgetFailure.value
+        if (options.log === 'one-shot') logger.info(`[subagent:${role}] result stopReason=${result.stopReason} in ${Date.now() - started}ms`)
+        if (result.stopReason !== 'completed') throw stopError(result.stopReason)
+        return { text: textFromBlocks(result.output), structured: result.structured, stopReason: result.stopReason, childId: String(run.id) }
+      } finally {
+        releaseOwnership?.()
+        await run.dispose()
+      }
+    }
+    const childId = makeSessionId('ar-one-shot-' + randomUUID())
+    const prompt = options.kind === 'repair' ? [{ type: 'text' as const, text: options.prompt }] : await this.nativePrompt(role, input, context, options.prompt)
+    const releaseRestriction = this.holdRestriction(childId, this.restrictionFor(role, options.kind))
     const startOptions = {
+      provider: this.providerName,
       label: options.label,
-      prompt: options.kind === 'repair' ? [{ type: 'text' as const, text: options.prompt }] : await this.nativePrompt(role, input, context, options.prompt),
+      childId,
+      prompt,
       parent: context.parent as Agent,
-      signal: context.signal,
       ...(options.schema !== undefined ? { outputSchema: options.schema } : {}),
       ...(agentOptions(route) ? { agentOptions: agentOptions(route) } : {}),
-      ...(READ_ONLY_DISCOVERY_ROLES.has(role) ? { toolFilter: { allow: [] } as ToolRestriction } : READ_ONLY_PAPER_ROLES.has(role) ? { toolFilter: { allow: options.kind === 'repair' ? [] : ['read', 'read_image', 'glob', 'grep'] } as ToolRestriction } : role === 'project-explorer' ? { toolFilter: { allow: [] } as ToolRestriction } : options.toolFilter ? { toolFilter: options.toolFilter } : {}),
+      signal: context.signal,
+      delivery: 'caller' as const,
     }
-    const start = () => transportWithExposure(role, input, options.prompt, () => this.runtime.start(this.providerName, startOptions), options.kind === 'repair')
-    const run = provisional ? await withRequestBinding(provisional, start) : await start()
-    if (options.log === 'one-shot') logger.info(`[subagent:${role}] started id=${String(run.id ?? '')}`)
+    let run
+    try {
+      const start = () => transportWithExposure(role, input, options.prompt, () => this.runtime.startActivation(startOptions), options.kind === 'repair')
+      run = provisional ? await withRequestBinding(provisional, start) : await start()
+    } catch (error) {
+      releaseRestriction()
+      throw error
+    }
+    if (options.log === 'one-shot') logger.info(`[subagent:${role}] started id=${String(run.childId ?? '')}`)
     const releaseOwnership = context.requestLedger
-      ? registerOwnedSession(String(run.id), sessionBinding(role, input.taskId ?? role, String(run.id), context, route, budgetFailure, options.kind)!)
+      ? registerOwnedSession(String(run.childId), sessionBinding(role, input.taskId ?? role, String(run.childId), context, route, budgetFailure, options.kind)!)
       : undefined
     try {
-      const result = await run.result
+      const result = await activationResult(run.result, context.signal)
       if (budgetFailure.value) throw budgetFailure.value
       if (options.log === 'one-shot') logger.info(`[subagent:${role}] result stopReason=${result.stopReason} in ${Date.now() - started}ms`)
       if (result.stopReason !== 'completed') throw stopError(result.stopReason)
-      return { text: textFromBlocks(result.output), structured: result.structured, stopReason: result.stopReason, childId: run.id }
+      return { text: textFromBlocks(result.output), structured: result.structured, stopReason: result.stopReason, childId: String(run.childId) }
     } finally {
       releaseOwnership?.()
+      releaseRestriction()
       await run.dispose()
     }
   }

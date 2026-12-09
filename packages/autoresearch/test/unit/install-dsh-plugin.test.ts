@@ -9,6 +9,51 @@ import { parse } from 'yaml'
 
 const yamlJsTag = { tag: 'tag:yaml.org,2002:js', resolve: (value: string) => value }
 
+test('upgrade migrates nested subagents while preserving custom preset settings', async (t) => {
+  const dshTestHome = await mkdtemp(join(tmpdir(), 'ar-install-upgrade-'))
+  t.after(() => rm(dshTestHome, { recursive: true, force: true }))
+  const profile = join(dshTestHome, 'profiles', 'web')
+  await mkdir(profile, { recursive: true })
+  await createHost(profile, true)
+  await writeFile(join(profile, 'package.json'), '{"private":true,"dependencies":{}}\n')
+  const patchPath = join(profile, 'cordis.patch.yml')
+  await writeFile(patchPath, `- insert:
+    - id: autoresearch-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: auto-research
+        description: Custom research
+        plugins:
+          - id: delegation
+            config:
+              - name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: custom_fork
+                  backgroundMode: true
+              - name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
+          - name: '@example/custom'
+            config:
+              backgroundMode: keep
+              platform: !!js process.platform
+`)
+  const install = () => {
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../../scripts/install-dsh-plugin.mjs', import.meta.url)), 'web'], {
+      env: { ...process.env, DSH_HOME: dshTestHome }, encoding: 'utf8',
+    })
+    assert.equal(result.status, 0, result.stderr)
+  }
+  install()
+  const first = await readFile(patchPath, 'utf8')
+  const preset = parse(first, { customTags: [yamlJsTag] })[0].insert[0].config
+  assert.equal(preset.description, 'Custom research')
+  assert.deepEqual(preset.plugins[0].config, [{ name: '@deepseek-ai/dsh-tool-subagent', config: { provider: 'fork', toolName: 'custom_fork' } }])
+  assert.equal(preset.plugins[1].config.backgroundMode, 'keep')
+  assert.match(first, /!!js process.platform/)
+  install()
+  assert.equal(await readFile(patchPath, 'utf8'), first)
+})
+
 async function createHost(profile: string, modern: boolean) {
   const host = join(profile, 'node_modules', '@deepseek-ai', 'dsh')
   await mkdir(host, { recursive: true })
@@ -52,9 +97,9 @@ test('installer adds the core plugin beside autoresearch-web and stays idempoten
   const delegation = installedPreset.find((row) => row.id === 'delegation')
   const subagents = (delegation?.config ?? []) as Array<{ id: string; config?: Record<string, unknown> }>
   const spawn = subagents.find((row) => row.id === 'tool-subagent')
-  assert.deepEqual(spawn?.config, { provider: 'spawn', toolName: 'subagent', modelSelectionSettings: true, backgroundMode: 'continuable' })
+  assert.deepEqual(spawn?.config, { provider: 'spawn', toolName: 'subagent', modelSelectionSettings: true })
   const fork = subagents.find((row) => row.id === 'tool-subagent-fork')
-  assert.deepEqual(fork?.config, { provider: 'fork', toolName: 'subagent_fork', backgroundMode: 'continuable' })
+  assert.deepEqual(fork?.config, { provider: 'fork', toolName: 'subagent_fork' })
   assert.equal(subagents.find((row) => row.id === 'workflow-ptc')?.config?.provider, 'spawn')
   assert.equal(subagents.some((row) => row.id === 'workflow-worker-thread'), false)
   await assert.rejects(stat(join(dshTestHome, '.agent-presets', 'auto_research')))

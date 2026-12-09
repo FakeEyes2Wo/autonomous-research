@@ -4,9 +4,9 @@
 
 基于 DSH 的 Agent/Subagent 系统实现，不依赖 Athena，不引入旧版 RunSpec/PipelineRunner/EventBus。
 
-仓库源码版本 **0.2.1**，与 Web 包同步；本次不发布到 npm。DSH peer 和引擎声明为 **0.2.0-rc.1 或 0.2.1-rc.2**，Cordis 为 **~4.0.4**；旧宿主需先升级。独立的 `dsh-cpa` 仍为 0.1.0。见[版本说明](../../docs/releases/v0.2.1.md)。
+仓库源码版本 **0.2.2**，与 Web 包同步；本次不发布到 npm。DSH peer 和引擎精确声明 **0.2.2-rc.3**，Cordis 为 **~4.1.0**。独立的 `dsh-cpa` 仍为 0.1.0。见[版本说明](../../docs/releases/v0.2.2.md)。
 
-本次为版本编号纠正，功能源码与 v0.3.0 相同；重新运行 typecheck、构建和 Web **91/91** 测试，复用相同源码的核心 **781/781** 功能基线。完整范围见[发布验证记录](../../docs/verification/2026-10-19-version-alignment-v0.2.1.md)；测试使用受控模型响应，不等于真实模型研究结论验收。
+本次迁移原生子代理接口及工具权限钩子，并升级已有预设。完整验证范围见[发布验证记录](../../docs/verification/2026-12-09-dsh-0.2.2-rc.3.md)；测试使用受控模型响应，不等于真实模型研究结论验收。
 
 ## 快速开始
 
@@ -54,7 +54,7 @@ planner 会收到一个受限、无敏感信息的 **outer AutoResearch runtime 
 
 ## AutoResearch 模式（DSH Preset）
 
-当前支持的宿主为 DSH `0.2.0-rc.1` 和 `0.2.1-rc.2`。安装脚本检测宿主提供的预设插件后，在目标 profile 的
+当前支持的宿主为 DSH `0.2.2-rc.3`。安装脚本检测宿主提供的预设插件后，在目标 profile 的
 `cordis.patch.yml` 中注册 `@deepseek-ai/dsh-agent-preset`，模式 ID 为
 `auto-research`，并将包内的 `agent.cordis.yml` 写入其 `config.plugins`。
 新版不再通过旧的 `~/.dsh/.agent-presets/` 目录发现模式；升级后需要重新执行

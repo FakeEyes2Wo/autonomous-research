@@ -12,6 +12,27 @@ import { FileMemoryStore } from '../../dist/memory/index.js'
 
 const parent = { id: 'parent', session: { id: 'parent-session' } }
 
+for (const legacy of [false, true]) {
+  test(`published ${legacy ? 'legacy' : 'native'} activation is disposed when parent cancels`, { timeout: 3000 }, async t => {
+    const runDir = await mkdtemp(join(tmpdir(), 'ar-provider-cancel-'))
+    t.after(() => rm(runDir, { recursive: true, force: true }))
+    const controller = new AbortController()
+    let disposed = 0
+    let rejectResult: (error: Error) => void = () => {}
+    const start = async () => {
+      setImmediate(() => controller.abort(new Error('parent cancelled')))
+      return {
+        id: 'cancel-child', childId: 'cancel-child',
+        result: new Promise((_resolve, reject) => { rejectResult = reject }),
+        async dispose() { disposed++; rejectResult(new Error('disposed')) },
+      }
+    }
+    const runtime = legacy ? { start } : { startActivation: start }
+    await assert.rejects(new SubagentRoleAgentProvider(runtime as never).run('planner', { runDir, taskId: 'cancel' }, context(runDir, controller.signal)), /parent cancelled/)
+    assert.equal(disposed, 1)
+  })
+}
+
 test('coverage reviewer has read-only native tools and JSON repair cannot gain write tools', async t => {
   const runDir = await mkdtemp(join(tmpdir(), 'ar-coverage-readonly-'))
   t.after(() => rm(runDir, { recursive: true, force: true }))
@@ -345,6 +366,110 @@ test('corrupt task registry fails closed instead of rerunning a child', async (t
     /invalid subagent task registry/,
   )
   assert.equal(starts, 0)
+})
+
+// ── 0.2.1 activation path ───────────────────────────────────────────────────
+// The tests above keep the 0.2.0-rc.1 one-shot/continuable fixtures alive. These
+// exercise the seam the installed 0.2.1 host actually calls.
+
+function recordRestriction(provider: SubagentRoleAgentProvider, spec: { childId?: unknown }, seen: Array<{ id: string; filter: unknown }>) {
+  const id = String(spec.childId ?? '')
+  provider.restrictAgent({
+    id,
+    ctx: { tools: { restrict(filter: unknown) { seen.push({ id, filter }); return () => undefined } } },
+  } as never)
+}
+
+test('0.2.1 activation API reserves a child id and applies the read-only restriction before start', async (t) => {
+  const runDir = await mkdtemp(join(tmpdir(), 'ar-provider-activation-one-shot-'))
+  t.after(() => rm(runDir, { recursive: true, force: true }))
+  const seen: Array<{ id: string; filter: unknown }> = []
+  let spec: Record<string, any> | undefined
+  let disposed = 0
+  let provider: SubagentRoleAgentProvider
+  const runtime = {
+    async startActivation(value: Record<string, any>) {
+      spec = value
+      recordRestriction(provider, value, seen)
+      return {
+        childId: value.childId,
+        messageId: 'message-1',
+        result: Promise.resolve({ structured: { verdict: 'PASS', issues: [] }, stopReason: 'completed' }),
+        async dispose() { disposed += 1 },
+      }
+    },
+  }
+  provider = new SubagentRoleAgentProvider(runtime as never)
+  const output = await provider.run('layout-reviewer', { runDir, taskId: 'activation-review' }, context(runDir))
+  assert.equal(spec?.provider, 'spawn')
+  assert.equal(spec?.delivery, 'caller')
+  assert.match(String(spec?.childId), /^ar-one-shot-/)
+  assert.deepEqual(spec?.parent, parent)
+  assert.equal(spec?.request, undefined)
+  assert.ok(Array.isArray(spec?.prompt))
+  assert.deepEqual(seen, [{ id: String(spec?.childId), filter: { allow: ['read', 'read_image', 'glob', 'grep'] } }])
+  assert.deepEqual(output.structured, { verdict: 'PASS', issues: [] })
+  assert.equal(disposed, 1)
+})
+
+test('0.2.1 activation API gives JSON repair an empty tool restriction', async (t) => {
+  const runDir = await mkdtemp(join(tmpdir(), 'ar-provider-activation-repair-'))
+  t.after(() => rm(runDir, { recursive: true, force: true }))
+  const seen: Array<{ id: string; filter: unknown }> = []
+  const specs: Array<Record<string, any>> = []
+  let provider: SubagentRoleAgentProvider
+  const runtime = {
+    async startActivation(value: Record<string, any>) {
+      specs.push(value)
+      recordRestriction(provider, value, seen)
+      const text = specs.length === 1 ? 'invalid' : '{"verdict":"PASS","issues":[]}'
+      return { childId: value.childId, result: Promise.resolve({ output: [{ type: 'text', text }], stopReason: 'completed' }), async dispose() {} }
+    },
+  }
+  provider = new SubagentRoleAgentProvider(runtime as never)
+  await provider.run('coverage-reviewer', { runDir, taskId: 'activation-repair', continuation: '{}' }, context(runDir))
+  assert.equal(specs.length, 2)
+  assert.deepEqual(seen[0]?.filter, { allow: ['read', 'read_image', 'glob', 'grep'] })
+  assert.deepEqual(seen[1]?.filter, { allow: [] })
+  assert.match(String(specs[1]?.label), /json-repair/)
+})
+
+test('0.2.1 activation API starts a continuable worker and records its completed registry entry', async (t) => {
+  const runDir = await mkdtemp(join(tmpdir(), 'ar-provider-activation-continuable-'))
+  t.after(() => rm(runDir, { recursive: true, force: true }))
+  const bus = eventBus()
+  const seen: Array<{ id: string; filter: unknown }> = []
+  const specs: Array<Record<string, any>> = []
+  let provider: SubagentRoleAgentProvider
+  const runtime = {
+    async startActivation(value: Record<string, any>) {
+      specs.push(value)
+      recordRestriction(provider, value, seen)
+      bus.emit({ id: String(value.childId), stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: '{"status":"completed","summary":"done","artifacts":[]}' }] })
+      assert.equal(value.request, undefined)
+      assert.equal(value.parent, parent)
+      assert.ok(Array.isArray(value.prompt))
+      return { childId: value.childId, messageId: 'message-1', result: new Promise(() => undefined), async dispose() {} }
+    },
+  }
+  provider = new SubagentRoleAgentProvider(runtime as never, { context: bus as never })
+  const first = await provider.run('research-worker', { runDir, taskId: 'activation-worker' }, context(runDir))
+  assert.equal(specs[0]?.delivery, 'caller')
+  assert.match(String(specs[0]?.childId), /^ar-/)
+  assert.equal(seen.length, 0)
+  assert.match(String(first.childId), /^ar-/)
+  assert.deepEqual(first.structured, { status: 'completed', summary: 'done', artifacts: [] })
+  const second = await provider.run('research-worker', { runDir, taskId: 'activation-worker' }, context(runDir))
+  assert.equal(specs.length, 1)
+  assert.deepEqual(second.structured, first.structured)
+  assert.match(await readFile(join(runDir, '.autoresearch', 'subagent-tasks.json'), 'utf8'), /completed/)
+})
+
+test('restrictAgent ignores children the provider did not start', () => {
+  let calls = 0
+  const provider = new SubagentRoleAgentProvider({} as never)
+  provider.restrictAgent({ id: 'some-other-child', ctx: { tools: { restrict() { calls += 1; return () => undefined } } } } as never)
+  assert.equal(calls, 0)
 })
 
 test('continuable JSON repair persists the original worker child identity only after repair succeeds', async (t) => {
